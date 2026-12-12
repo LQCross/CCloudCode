@@ -1,4 +1,4 @@
-﻿/*
+/*
  * KnownFolderRedirect.c
  *
  * 复刻系统「文件夹属性 -> 位置 -> 移动 / 还原默认」的后台动作，不含界面。
@@ -43,10 +43,11 @@
 #pragma comment(lib, "uuid.lib")
 #endif
 
-/* ---------- 控制台宽字符输出 ---------- */
+/* ---------- console wide-char output ---------- */
 /*
- * 不走 wprintf：MSVC CRT 宽字符转多字节受 locale/代码页影响，中文易丢成问号或乱码。
- * 控制台句柄直接 WriteConsoleW 写 UTF-16；重定向到文件/管道时转 UTF-8 写。
+ * Do not use wprintf: MSVC CRT wide->multibyte conversion depends on locale / code page,
+ * Chinese chars easily turn into '?' or garbled. WriteConsoleW writes UTF-16 straight
+ * to the console handle; when redirected to file/pipe, convert to UTF-8.
  */
 static void WOut(const wchar_t *fmt, ...)
 {
@@ -75,11 +76,11 @@ static void WOut(const wchar_t *fmt, ...)
     }
 }
 
-/* ---------- Known Folder 表 ---------- */
+/* ---------- Known Folder table ---------- */
 typedef struct {
     const wchar_t *name;
     const KNOWNFOLDERID *id;
-    const wchar_t *defaultRel;   /* 默认相对用户目录的真实目录名 */
+    const wchar_t *defaultRel;
 } FolderEntry;
 
 static const FolderEntry kFolders[] = {
@@ -100,22 +101,22 @@ static const FolderEntry *LookupFolder(const wchar_t *name)
     return NULL;
 }
 
-/* ---------- 工具 ---------- */
+/* ---------- helpers ---------- */
 
-/* 取当前已知文件夹路径，调用者 CoTaskMemFree */
+/* Read current known folder path; caller CoTaskMemFree */
 static HRESULT QueryCurrentPath(REFKNOWNFOLDERID id, wchar_t **out)
 {
     return SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, NULL, out);
 }
 
-/* 多级创建目录 */
+/* Create directory tree recursively */
 static BOOL EnsureDirectory(const wchar_t *path)
 {
     DWORD rc = SHCreateDirectoryExW(NULL, path, NULL);
     return rc == ERROR_SUCCESS || rc == ERROR_ALREADY_EXISTS;
 }
 
-/* 拼接 a + "\" + b，输出到 buf */
+/* Join a + "\" + b into buf */
 static void JoinPath(wchar_t *buf, size_t bufChars,
                      const wchar_t *a, const wchar_t *b)
 {
@@ -123,16 +124,15 @@ static void JoinPath(wchar_t *buf, size_t bufChars,
 }
 
 /*
- * 递归搬目录树：src -> dst
- * - dst 不存在则创建
- * - 目录递归下移；文件 MoveFileExW（跨卷自动 copy-on-move）
- * - 不删除 src 根目录本身（与系统一致，旧根留空）
- * 返回 TRUE 全部成功。
+ * Recursively move tree src -> dst.
+ * - create dst if missing
+ * - recurse into dirs; MoveFileExW for files (cross-volume copy allowed)
+ * - keep src root itself (left empty, same as system behavior)
  */
 static BOOL MoveTree(const wchar_t *src, const wchar_t *dst)
 {
     if (!EnsureDirectory(dst)) {
-        WOut(L"  [错误] 无法创建目标目录: %s (err=%lu)\n", dst, GetLastError());
+        WOut(L"  [\u9519\u8BEF] \u65E0\u6CD5\u521B\u5EFA\u76EE\u6807\u76EE\u5F55: %s (err=%lu)\n", dst, GetLastError());
         return FALSE;
     }
 
@@ -142,7 +142,7 @@ static BOOL MoveTree(const wchar_t *src, const wchar_t *dst)
 
     HANDLE h = FindFirstFileW(pattern, &fd);
     if (h == INVALID_HANDLE_VALUE) {
-        WOut(L"  [错误] 枚举源目录失败: %s (err=%lu)\n", src, GetLastError());
+        WOut(L"  [\u9519\u8BEF] \u679A\u4E3E\u6E90\u76EE\u5F55\u5931\u8D25: %s (err=%lu)\n", src, GetLastError());
         return FALSE;
     }
 
@@ -158,10 +158,9 @@ static BOOL MoveTree(const wchar_t *src, const wchar_t *dst)
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             if (!MoveTree(from, to)) { ok = FALSE; break; }
         } else {
-            DWORD flag = MOVEFILE_COPY_ALLOWED;          /* 允许跨卷 */
-            /* 已存在目标先覆盖搬移 */
+            DWORD flag = MOVEFILE_COPY_ALLOWED;
             if (!MoveFileExW(from, to, flag | MOVEFILE_REPLACE_EXISTING)) {
-                WOut(L"  [错误] 移动文件失败: %s -> %s (err=%lu)\n",
+                WOut(L"  [\u9519\u8BEF] \u79FB\u52A8\u6587\u4EF6\u5931\u8D25: %s -> %s (err=%lu)\n",
                         from, to, GetLastError());
                 ok = FALSE; break;
             }
@@ -172,69 +171,69 @@ static BOOL MoveTree(const wchar_t *src, const wchar_t *dst)
     return ok;
 }
 
-/* 取用户配置目录 C:\Users\<user> */
+/* Get user profile dir C:\Users\<user> */
 static BOOL GetProfileDir(wchar_t *buf, size_t bufChars)
 {
     DWORD n = (DWORD)bufChars;
     return GetUserProfileDirectoryW(NULL, buf, &n);
 }
 
-/* ---------- 核心动作 ---------- */
+/* ---------- core actions ---------- */
 
-/* 只改登记位置，不搬文件 */
+/* Register path only, do not move files */
 static HRESULT LinkFolder(const FolderEntry *e, const wchar_t *newPath)
 {
     if (!EnsureDirectory(newPath)) {
-        WOut(L"[错误] 目标目录无法创建: %s\n", newPath);
+        WOut(L"[\u9519\u8BEF] \u76EE\u6807\u76EE\u5F55\u65E0\u6CD5\u521B\u5EFA: %s\n", newPath);
         return E_FAIL;
     }
     HRESULT hr = SHSetKnownFolderPath(e->id, KF_FLAG_DONT_UNEXPAND, NULL, newPath);
     if (SUCCEEDED(hr)) {
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, newPath, NULL);
-        WOut(L"[完成] 已登记路径(未搬文件): %s\n", newPath);
+        WOut(L"[\u5B8C\u6210] \u5DF2\u767B\u8BB0\u8DEF\u5F84(\u672A\u642C\u6587\u4EF6): %s\n", newPath);
     } else {
-        WOut(L"[错误] SHSetKnownFolderPath 失败: 0x%08X\n", (unsigned)hr);
+        WOut(L"[\u9519\u8BEF] SHSetKnownFolderPath \u5931\u8D25: 0x%08X\n", (unsigned)hr);
     }
     return hr;
 }
 
-/* 搬文件 + 改登记位置（面板「移动」按钮等价动作） */
+/* Move files then register path (equivalent to the panel Move button) */
 static HRESULT MoveFolder(const FolderEntry *e, const wchar_t *newPath)
 {
     wchar_t *oldPath = NULL;
     HRESULT hr = QueryCurrentPath(e->id, &oldPath);
     if (FAILED(hr)) {
-        WOut(L"[错误] 读取当前路径失败: 0x%08X\n", (unsigned)hr);
+        WOut(L"[\u9519\u8BEF] \u8BFB\u53D6\u5F53\u524D\u8DEF\u5F84\u5931\u8D25: 0x%08X\n", (unsigned)hr);
         return hr;
     }
 
-    WOut(L"[当前] %s\n", oldPath);
-    WOut(L"[目标] %s\n", newPath);
+    WOut(L"[\u5F53\u524D] %s\n", oldPath);
+    WOut(L"[\u76EE\u6807] %s\n", newPath);
 
     if (_wcsicmp(oldPath, newPath) == 0) {
-        WOut(L"[提示] 新旧路径相同，无需操作。\n");
+        WOut(L"[\u63D0\u793A] \u65B0\u65E7\u8DEF\u5F84\u76F8\u540C\uFF0C\u65E0\u9700\u64CD\u4F5C\u3002\n");
         CoTaskMemFree(oldPath);
         return S_OK;
     }
 
-    /* 防护：新路径不能是旧路径的子目录（避免嵌套循环搬移） */
+    /* Guard: new path must not be a subdir of old path (avoid nesting loop) */
     if (PathIsPrefixW(oldPath, newPath)) {
-        WOut(L"[错误] 新路径不能位于原文件夹内部: %s\n", newPath);
+        WOut(L"[\u9519\u8BEF] \u65B0\u8DEF\u5F84\u4E0D\u80FD\u4F4D\u4E8E\u539F\u6587\u4EF6\u5939\u5185\u90E8: %s\n", newPath);
         CoTaskMemFree(oldPath);
         return E_INVALIDARG;
     }
 
-    /* 1. 先搬内容 */
+    /* 1. move content first */
     if (!MoveTree(oldPath, newPath)) {
-        WOut(L"[中止] 文件迁移未完成，注册表未改动。\n");
+        WOut(L"[\u4E2D\u6B62] \u6587\u4EF6\u8FC1\u79FB\u672A\u5B8C\u6210\uFF0C\u6CE8\u518C\u8868\u672A\u6539\u52A8\u3002\n");
         CoTaskMemFree(oldPath);
         return E_FAIL;
     }
 
-    /* 2. 搬成功后才改登记位置 */
+    /* 2. register path only after move succeeds */
     hr = SHSetKnownFolderPath(e->id, KF_FLAG_DONT_UNEXPAND, NULL, newPath);
     if (FAILED(hr)) {
-        WOut(L"[警告] 文件已迁移，但写注册表失败: 0x%08X\n", (unsigned)hr);
+        WOut(L"[\u8B66\u544A] \u6587\u4EF6\u5DF2\u8FC1\u79FB\uFF0C\u4F46\u5199\u6CE8\u518C\u8868\u5931\u8D25: 0x%08X\n", (unsigned)hr);
         CoTaskMemFree(oldPath);
         return hr;
     }
@@ -242,17 +241,17 @@ static HRESULT MoveFolder(const FolderEntry *e, const wchar_t *newPath)
     SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, newPath, NULL);
     SHChangeNotify(SHCNE_MKDIR,      SHCNF_PATHW, newPath, NULL);
 
-    WOut(L"[完成] 迁移并登记成功。旧目录保留为空: %s\n", oldPath);
+    WOut(L"[\u5B8C\u6210] \u8FC1\u79FB\u5E76\u767B\u8BB0\u6210\u529F\u3002\u65E7\u76EE\u5F55\u4FDD\u7559\u4E3A\u7A7A: %s\n", oldPath);
     CoTaskMemFree(oldPath);
     return S_OK;
 }
 
-/* 还原默认（面板「还原默认值」按钮等价动作） */
+/* Restore default (equivalent to the panel Restore Default button) */
 static HRESULT ResetFolder(const FolderEntry *e)
 {
     wchar_t profile[MAX_PATH], defPath[MAX_PATH];
     if (!GetProfileDir(profile, MAX_PATH)) {
-        WOut(L"[错误] 取用户目录失败: %lu\n", GetLastError());
+        WOut(L"[\u9519\u8BEF] \u53D6\u7528\u6237\u76EE\u5F55\u5931\u8D25: %lu\n", GetLastError());
         return E_FAIL;
     }
     JoinPath(defPath, MAX_PATH, profile, e->defaultRel);
@@ -260,16 +259,16 @@ static HRESULT ResetFolder(const FolderEntry *e)
     wchar_t *oldPath = NULL;
     QueryCurrentPath(e->id, &oldPath);
 
-    WOut(L"[当前] %s\n", oldPath ? oldPath : L"(未知)");
-    WOut(L"[默认] %s\n", defPath);
+    WOut(L"[\u5F53\u524D] %s\n", oldPath ? oldPath : L"(\u672A\u77E5)");
+    WOut(L"[\u9ED8\u8BA4] %s\n", defPath);
 
-    /* 系统「还原默认」只把登记位置写回默认目录，不强制搬回文件 */
+    /* Restore default only rewrites the registered path; files are not moved back */
     HRESULT hr = SHSetKnownFolderPath(e->id, KF_FLAG_DONT_UNEXPAND, NULL, defPath);
     if (SUCCEEDED(hr)) {
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, defPath, NULL);
-        WOut(L"[完成] 已还原默认位置。\n");
+        WOut(L"[\u5B8C\u6210] \u5DF2\u8FD8\u539F\u9ED8\u8BA4\u4F4D\u7F6E\u3002\n");
     } else {
-        WOut(L"[错误] 还原失败: 0x%08X\n", (unsigned)hr);
+        WOut(L"[\u9519\u8BEF] \u8FD8\u539F\u5931\u8D25: 0x%08X\n", (unsigned)hr);
     }
 
     if (oldPath) CoTaskMemFree(oldPath);
@@ -284,17 +283,17 @@ static void PrintQuery(const FolderEntry *e)
         WOut(L"%-10s -> %s\n", e->name, p);
         CoTaskMemFree(p);
     } else {
-        WOut(L"%-10s -> (读取失败 0x%08X)\n", e->name, (unsigned)hr);
+        WOut(L"%-10s -> (\u8BFB\u53D6\u5931\u8D25 0x%08X)\n", e->name, (unsigned)hr);
     }
 }
 
 static void Usage(void)
 {
-    WOut(L"KnownFolderRedirect - 复刻系统文件夹位置重定向\n");
-    WOut(L"用法:\n");
+    WOut(L"KnownFolderRedirect - \u590D\u523B\u7CFB\u7EDF\u6587\u4EF6\u5939\u4F4D\u7F6E\u91CD\u5B9A\u5411\n");
+    WOut(L"\u7528\u6CD5:\n");
     WOut(L"  KFR.exe query  <folder>\n");
-    WOut(L"  KFR.exe move   <folder> <新路径>\n");
-    WOut(L"  KFR.exe link   <folder> <新路径>\n");
+    WOut(L"  KFR.exe move   <folder> <\u65B0\u8DEF\u5F84>\n");
+    WOut(L"  KFR.exe link   <folder> <\u65B0\u8DEF\u5F84>\n");
     WOut(L"  KFR.exe reset  <folder>\n");
     WOut(L"folder: pictures | documents | desktop | downloads | music | videos\n");
 }
@@ -307,7 +306,7 @@ int wmain(int argc, wchar_t **argv)
 
     const FolderEntry *e = LookupFolder(argv[2]);
     if (!e) {
-        WOut(L"[错误] 未知文件夹: %s\n", argv[2]);
+        WOut(L"[\u9519\u8BEF] \u672A\u77E5\u6587\u4EF6\u5939: %s\n", argv[2]);
         Usage(); return 1;
     }
 
