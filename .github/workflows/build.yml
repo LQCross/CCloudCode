@@ -19,7 +19,7 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
 
       - name: Build (cl)
-        run: cl /W4 /UTF-8 /O2 /nologo KnownFolderRedirect.c /Fe:KFR.exe shell32.lib ole32.lib shlwapi.lib userenv.lib uuid.lib
+        run: cl /W4 /UTF-8 /O2 /nologo KnownFolderRedirect.c /Fe:KFR.exe shell32.lib ole32.lib shlwapi.lib userenv.lib advapi32.lib uuid.lib
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -27,9 +27,9 @@ jobs:
           name: KFR-exe
           path: KFR.exe
 
-      - name: Publish Release v0.1.0
+      - name: Publish Release v0.2.0
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.0
-          name: v0.1.0
+          tag_name: v0.2.0
+          name: v0.2.0
           files: KFR.exe

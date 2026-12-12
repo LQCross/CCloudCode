@@ -9,13 +9,15 @@
  *   3. /move  : 递归把旧目录全部内容迁到新目录（跨卷复制后删源），旧根目录保留为空
  *      /nomove: 只改登记位置，不搬文件（等同面板里只改路径后确定）
  *   4. 调 SHSetKnownFolderPath 写注册表（User Shell Folders / Shell Folders）
+ *      并同步遗留老键名（My Video / My Pictures / My Music / Personal / Desktop），
+ *      避免 GUID 键与老键名两套登记分裂。
  *   5. SHChangeNotify 通知 Explorer 刷新
  *   6. /reset : 还原到用户目录下的默认标准文件夹
  *
  * 编译（MSVC）:
- *   cl /W4 /UTF-8 /O2 KnownFolderRedirect.c /Fe:KFR.exe shell32.lib ole32.lib shlwapi.lib userenv.lib uuid.lib
+ *   cl /W4 /UTF-8 /O2 KnownFolderRedirect.c /Fe:KFR.exe shell32.lib ole32.lib shlwapi.lib userenv.lib advapi32.lib uuid.lib
  * 编译（MinGW）:
- *   gcc -Wall -Wextra -municode -O2 KnownFolderRedirect.c -o KFR.exe -lshell32 -lole32 -lshlwapi -luserenv -luuid
+ *   gcc -Wall -Wextra -municode -O2 KnownFolderRedirect.c -o KFR.exe -lshell32 -lole32 -lshlwapi -luserenv -ladvapi32 -luuid
  *
  * 用法:
  *   KFR.exe query  <folder>
@@ -40,6 +42,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "userenv.lib")
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "uuid.lib")
 #endif
 
@@ -81,15 +84,16 @@ typedef struct {
     const wchar_t *name;
     const KNOWNFOLDERID *id;
     const wchar_t *defaultRel;
+    const wchar_t *legacy;   /* legacy shell-folder value name, NULL if none */
 } FolderEntry;
 
 static const FolderEntry kFolders[] = {
-    { L"pictures",  &FOLDERID_Pictures,  L"Pictures"  },
-    { L"documents", &FOLDERID_Documents, L"Documents" },
-    { L"desktop",   &FOLDERID_Desktop,   L"Desktop"   },
-    { L"downloads", &FOLDERID_Downloads, L"Downloads" },
-    { L"music",     &FOLDERID_Music,    L"Music"     },
-    { L"videos",    &FOLDERID_Videos,    L"Videos"    },
+    { L"pictures",  &FOLDERID_Pictures,   L"Pictures",  L"My Pictures" },
+    { L"documents", &FOLDERID_Documents,  L"Documents", L"Personal"   },
+    { L"desktop",   &FOLDERID_Desktop,   L"Desktop",   L"Desktop"     },
+    { L"downloads", &FOLDERID_Downloads, L"Downloads", NULL          },
+    { L"music",     &FOLDERID_Music,      L"Music",     L"My Music"    },
+    { L"videos",    &FOLDERID_Videos,     L"Videos",    L"My Video"    },
 };
 #define FOLDER_COUNT (sizeof(kFolders)/sizeof(kFolders[0]))
 
@@ -178,6 +182,52 @@ static BOOL GetProfileDir(wchar_t *buf, size_t bufChars)
     return GetUserProfileDirectoryW(NULL, buf, &n);
 }
 
+/* ---------- registry legacy/ cache sync ---------- */
+
+static const wchar_t *kUserShellKey =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
+static const wchar_t *kShellKey =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders";
+
+/* Write one registry value under HKCU; create key if missing. */
+static HRESULT WriteRegValue(const wchar_t *subKey, const wchar_t *name,
+                             const wchar_t *value, DWORD type)
+{
+    HKEY hk;
+    LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, subKey, 0, KEY_SET_VALUE, &hk);
+    if (rc != ERROR_SUCCESS) {
+        rc = RegCreateKeyExW(HKEY_CURRENT_USER, subKey, 0, NULL, 0,
+                             KEY_SET_VALUE, NULL, &hk, NULL);
+    }
+    if (rc != ERROR_SUCCESS) return HRESULT_FROM_WIN32(rc);
+
+    rc = RegSetValueExW(hk, name, 0, type,
+                        (const BYTE *)value,
+                        (DWORD)((wcslen(value) + 1) * sizeof(wchar_t)));
+    RegCloseKey(hk);
+    return HRESULT_FROM_WIN32(rc);
+}
+
+/*
+ * Keep the GUID entry and the legacy shell-folder value name in sync, in both
+ * User Shell Folders (REG_EXPAND_SZ) and the Shell Folders cache (REG_SZ).
+ * SHSetKnownFolderPath already writes the GUID entry; this fills the legacy
+ * names so the two views cannot diverge.
+ */
+static void SyncLegacyAndCache(const FolderEntry *e, const wchar_t *path)
+{
+    LPOLESTR guidStr = NULL;
+    if (StringFromCLSID((REFCLSID)e->id, &guidStr) != S_OK || !guidStr) return;
+
+    WriteRegValue(kUserShellKey, guidStr, path, REG_EXPAND_SZ);
+    if (e->legacy) WriteRegValue(kUserShellKey, e->legacy, path, REG_EXPAND_SZ);
+
+    WriteRegValue(kShellKey, guidStr, path, REG_SZ);
+    if (e->legacy) WriteRegValue(kShellKey, e->legacy, path, REG_SZ);
+
+    CoTaskMemFree(guidStr);
+}
+
 /* ---------- core actions ---------- */
 
 /* Register path only, do not move files */
@@ -189,6 +239,7 @@ static HRESULT LinkFolder(const FolderEntry *e, const wchar_t *newPath)
     }
     HRESULT hr = SHSetKnownFolderPath(e->id, KF_FLAG_DONT_UNEXPAND, NULL, newPath);
     if (SUCCEEDED(hr)) {
+        SyncLegacyAndCache(e, newPath);
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, newPath, NULL);
         WOut(L"[\u5B8C\u6210] \u5DF2\u767B\u8BB0\u8DEF\u5F84(\u672A\u642C\u6587\u4EF6): %s\n", newPath);
     } else {
@@ -237,6 +288,7 @@ static HRESULT MoveFolder(const FolderEntry *e, const wchar_t *newPath)
         CoTaskMemFree(oldPath);
         return hr;
     }
+    SyncLegacyAndCache(e, newPath);
 
     SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, newPath, NULL);
     SHChangeNotify(SHCNE_MKDIR,      SHCNF_PATHW, newPath, NULL);
@@ -265,6 +317,7 @@ static HRESULT ResetFolder(const FolderEntry *e)
     /* Restore default only rewrites the registered path; files are not moved back */
     HRESULT hr = SHSetKnownFolderPath(e->id, KF_FLAG_DONT_UNEXPAND, NULL, defPath);
     if (SUCCEEDED(hr)) {
+        SyncLegacyAndCache(e, defPath);
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, defPath, NULL);
         WOut(L"[\u5B8C\u6210] \u5DF2\u8FD8\u539F\u9ED8\u8BA4\u4F4D\u7F6E\u3002\n");
     } else {
