@@ -31,8 +31,9 @@
 #include <shlwapi.h>
 #include <userenv.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
 #include <wchar.h>
-#include <locale.h>
 
 #if defined(_MSC_VER)
 #pragma comment(lib, "shell32.lib")
@@ -41,6 +42,38 @@
 #pragma comment(lib, "userenv.lib")
 #pragma comment(lib, "uuid.lib")
 #endif
+
+/* ---------- 控制台宽字符输出 ---------- */
+/*
+ * 不走 wprintf：MSVC CRT 宽字符转多字节受 locale/代码页影响，中文易丢成问号或乱码。
+ * 控制台句柄直接 WriteConsoleW 写 UTF-16；重定向到文件/管道时转 UTF-8 写。
+ */
+static void WOut(const wchar_t *fmt, ...)
+{
+    wchar_t buf[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf_s(buf, sizeof(buf) / sizeof(buf[0]), _TRUNCATE, fmt, ap);
+    va_end(ap);
+
+    size_t len = wcslen(buf);
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (h == NULL || h == INVALID_HANDLE_VALUE) return;
+
+    DWORD mode;
+    if (GetConsoleMode(h, &mode)) {
+        WriteConsoleW(h, buf, (DWORD)len, NULL, NULL);
+    } else {
+        int n = WideCharToMultiByte(CP_UTF8, 0, buf, (int)len, NULL, 0, NULL, NULL);
+        if (n <= 0) return;
+        char *utf = (char *)malloc((size_t)n);
+        if (!utf) return;
+        WideCharToMultiByte(CP_UTF8, 0, buf, (int)len, utf, n, NULL, NULL);
+        DWORD written = 0;
+        WriteFile(h, utf, (DWORD)n, &written, NULL);
+        free(utf);
+    }
+}
 
 /* ---------- Known Folder 表 ---------- */
 typedef struct {
@@ -99,7 +132,7 @@ static void JoinPath(wchar_t *buf, size_t bufChars,
 static BOOL MoveTree(const wchar_t *src, const wchar_t *dst)
 {
     if (!EnsureDirectory(dst)) {
-        wprintf(L"  [错误] 无法创建目标目录: %s (err=%lu)\n", dst, GetLastError());
+        WOut(L"  [错误] 无法创建目标目录: %s (err=%lu)\n", dst, GetLastError());
         return FALSE;
     }
 
@@ -109,7 +142,7 @@ static BOOL MoveTree(const wchar_t *src, const wchar_t *dst)
 
     HANDLE h = FindFirstFileW(pattern, &fd);
     if (h == INVALID_HANDLE_VALUE) {
-        wprintf(L"  [错误] 枚举源目录失败: %s (err=%lu)\n", src, GetLastError());
+        WOut(L"  [错误] 枚举源目录失败: %s (err=%lu)\n", src, GetLastError());
         return FALSE;
     }
 
@@ -128,7 +161,7 @@ static BOOL MoveTree(const wchar_t *src, const wchar_t *dst)
             DWORD flag = MOVEFILE_COPY_ALLOWED;          /* 允许跨卷 */
             /* 已存在目标先覆盖搬移 */
             if (!MoveFileExW(from, to, flag | MOVEFILE_REPLACE_EXISTING)) {
-                wprintf(L"  [错误] 移动文件失败: %s -> %s (err=%lu)\n",
+                WOut(L"  [错误] 移动文件失败: %s -> %s (err=%lu)\n",
                         from, to, GetLastError());
                 ok = FALSE; break;
             }
@@ -152,15 +185,15 @@ static BOOL GetProfileDir(wchar_t *buf, size_t bufChars)
 static HRESULT LinkFolder(const FolderEntry *e, const wchar_t *newPath)
 {
     if (!EnsureDirectory(newPath)) {
-        wprintf(L"[错误] 目标目录无法创建: %s\n", newPath);
+        WOut(L"[错误] 目标目录无法创建: %s\n", newPath);
         return E_FAIL;
     }
     HRESULT hr = SHSetKnownFolderPath(e->id, KF_FLAG_DONT_UNEXPAND, NULL, newPath);
     if (SUCCEEDED(hr)) {
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, newPath, NULL);
-        wprintf(L"[完成] 已登记路径(未搬文件): %s\n", newPath);
+        WOut(L"[完成] 已登记路径(未搬文件): %s\n", newPath);
     } else {
-        wprintf(L"[错误] SHSetKnownFolderPath 失败: 0x%08X\n", (unsigned)hr);
+        WOut(L"[错误] SHSetKnownFolderPath 失败: 0x%08X\n", (unsigned)hr);
     }
     return hr;
 }
@@ -171,29 +204,29 @@ static HRESULT MoveFolder(const FolderEntry *e, const wchar_t *newPath)
     wchar_t *oldPath = NULL;
     HRESULT hr = QueryCurrentPath(e->id, &oldPath);
     if (FAILED(hr)) {
-        wprintf(L"[错误] 读取当前路径失败: 0x%08X\n", (unsigned)hr);
+        WOut(L"[错误] 读取当前路径失败: 0x%08X\n", (unsigned)hr);
         return hr;
     }
 
-    wprintf(L"[当前] %s\n", oldPath);
-    wprintf(L"[目标] %s\n", newPath);
+    WOut(L"[当前] %s\n", oldPath);
+    WOut(L"[目标] %s\n", newPath);
 
     if (_wcsicmp(oldPath, newPath) == 0) {
-        wprintf(L"[提示] 新旧路径相同，无需操作。\n");
+        WOut(L"[提示] 新旧路径相同，无需操作。\n");
         CoTaskMemFree(oldPath);
         return S_OK;
     }
 
     /* 防护：新路径不能是旧路径的子目录（避免嵌套循环搬移） */
     if (PathIsPrefixW(oldPath, newPath)) {
-        wprintf(L"[错误] 新路径不能位于原文件夹内部: %s\n", newPath);
+        WOut(L"[错误] 新路径不能位于原文件夹内部: %s\n", newPath);
         CoTaskMemFree(oldPath);
         return E_INVALIDARG;
     }
 
     /* 1. 先搬内容 */
     if (!MoveTree(oldPath, newPath)) {
-        wprintf(L"[中止] 文件迁移未完成，注册表未改动。\n");
+        WOut(L"[中止] 文件迁移未完成，注册表未改动。\n");
         CoTaskMemFree(oldPath);
         return E_FAIL;
     }
@@ -201,7 +234,7 @@ static HRESULT MoveFolder(const FolderEntry *e, const wchar_t *newPath)
     /* 2. 搬成功后才改登记位置 */
     hr = SHSetKnownFolderPath(e->id, KF_FLAG_DONT_UNEXPAND, NULL, newPath);
     if (FAILED(hr)) {
-        wprintf(L"[警告] 文件已迁移，但写注册表失败: 0x%08X\n", (unsigned)hr);
+        WOut(L"[警告] 文件已迁移，但写注册表失败: 0x%08X\n", (unsigned)hr);
         CoTaskMemFree(oldPath);
         return hr;
     }
@@ -209,7 +242,7 @@ static HRESULT MoveFolder(const FolderEntry *e, const wchar_t *newPath)
     SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, newPath, NULL);
     SHChangeNotify(SHCNE_MKDIR,      SHCNF_PATHW, newPath, NULL);
 
-    wprintf(L"[完成] 迁移并登记成功。旧目录保留为空: %s\n", oldPath);
+    WOut(L"[完成] 迁移并登记成功。旧目录保留为空: %s\n", oldPath);
     CoTaskMemFree(oldPath);
     return S_OK;
 }
@@ -219,7 +252,7 @@ static HRESULT ResetFolder(const FolderEntry *e)
 {
     wchar_t profile[MAX_PATH], defPath[MAX_PATH];
     if (!GetProfileDir(profile, MAX_PATH)) {
-        wprintf(L"[错误] 取用户目录失败: %lu\n", GetLastError());
+        WOut(L"[错误] 取用户目录失败: %lu\n", GetLastError());
         return E_FAIL;
     }
     JoinPath(defPath, MAX_PATH, profile, e->defaultRel);
@@ -227,16 +260,16 @@ static HRESULT ResetFolder(const FolderEntry *e)
     wchar_t *oldPath = NULL;
     QueryCurrentPath(e->id, &oldPath);
 
-    wprintf(L"[当前] %s\n", oldPath ? oldPath : L"(未知)");
-    wprintf(L"[默认] %s\n", defPath);
+    WOut(L"[当前] %s\n", oldPath ? oldPath : L"(未知)");
+    WOut(L"[默认] %s\n", defPath);
 
     /* 系统「还原默认」只把登记位置写回默认目录，不强制搬回文件 */
     HRESULT hr = SHSetKnownFolderPath(e->id, KF_FLAG_DONT_UNEXPAND, NULL, defPath);
     if (SUCCEEDED(hr)) {
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, defPath, NULL);
-        wprintf(L"[完成] 已还原默认位置。\n");
+        WOut(L"[完成] 已还原默认位置。\n");
     } else {
-        wprintf(L"[错误] 还原失败: 0x%08X\n", (unsigned)hr);
+        WOut(L"[错误] 还原失败: 0x%08X\n", (unsigned)hr);
     }
 
     if (oldPath) CoTaskMemFree(oldPath);
@@ -248,34 +281,33 @@ static void PrintQuery(const FolderEntry *e)
     wchar_t *p = NULL;
     HRESULT hr = QueryCurrentPath(e->id, &p);
     if (SUCCEEDED(hr)) {
-        wprintf(L"%-10s -> %s\n", e->name, p);
+        WOut(L"%-10s -> %s\n", e->name, p);
         CoTaskMemFree(p);
     } else {
-        wprintf(L"%-10s -> (读取失败 0x%08X)\n", e->name, (unsigned)hr);
+        WOut(L"%-10s -> (读取失败 0x%08X)\n", e->name, (unsigned)hr);
     }
 }
 
 static void Usage(void)
 {
-    wprintf(L"KnownFolderRedirect - 复刻系统文件夹位置重定向\n");
-    wprintf(L"用法:\n");
-    wprintf(L"  KFR.exe query  <folder>\n");
-    wprintf(L"  KFR.exe move   <folder> <新路径>\n");
-    wprintf(L"  KFR.exe link   <folder> <新路径>\n");
-    wprintf(L"  KFR.exe reset  <folder>\n");
-    wprintf(L"folder: pictures | documents | desktop | downloads | music | videos\n");
+    WOut(L"KnownFolderRedirect - 复刻系统文件夹位置重定向\n");
+    WOut(L"用法:\n");
+    WOut(L"  KFR.exe query  <folder>\n");
+    WOut(L"  KFR.exe move   <folder> <新路径>\n");
+    WOut(L"  KFR.exe link   <folder> <新路径>\n");
+    WOut(L"  KFR.exe reset  <folder>\n");
+    WOut(L"folder: pictures | documents | desktop | downloads | music | videos\n");
 }
 
 int wmain(int argc, wchar_t **argv)
 {
     SetConsoleOutputCP(CP_UTF8);
-    setlocale(LC_ALL, ".UTF8");
 
     if (argc < 3) { Usage(); return 1; }
 
     const FolderEntry *e = LookupFolder(argv[2]);
     if (!e) {
-        wprintf(L"[错误] 未知文件夹: %s\n", argv[2]);
+        WOut(L"[错误] 未知文件夹: %s\n", argv[2]);
         Usage(); return 1;
     }
 
