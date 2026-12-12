@@ -12,6 +12,7 @@ Windows 用户 Shell 文件夹（Known Folder）位置重定向工具，C / Win3
 
 写入时同步 GUID 键与遗留老键名（`My Video` / `My Pictures` / `My Music` / `Personal` / `Desktop`），
 并刷新 `User Shell Folders` 与 `Shell Folders` 两处登记，避免两套登记分裂。
+目标目录补齐默认 `desktop.ini`（特殊文件夹图标 + 本地化显示名），已有 ini 不覆盖。
 
 ## 用法
 
@@ -29,19 +30,19 @@ KFR.exe reset  <folder>
 ### MSVC (cl)
 
 ```
-cl /W4 /UTF-8 /O2 KnownFolderRedirect.c /Fe:KFR.exe shell32.lib ole32.lib shlwapi.lib userenv.lib advapi32.lib uuid.lib
+cl /W4 /UTF-8 /O2 KnownFolderRedirect.c /Fe:KFR.exe shell32.lib ole32.lib shlwapi.lib advapi32.lib uuid.lib
 ```
 
 ### MinGW (gcc)
 
 ```
-gcc -Wall -Wextra -municode -O2 KnownFolderRedirect.c -o KFR.exe -lshell32 -lole32 -lshlwapi -luserenv -ladvapi32 -luuid
+gcc -Wall -Wextra -municode -O2 KnownFolderRedirect.c -o KFR.exe -lshell32 -lole32 -lshlwapi -ladvapi32 -luuid
 ```
 
 ## 说明
 
 - 改 `HKCU`，无需管理员
-- `move` 中途失败不回滚已搬文件
+- `move` 中途失败不回滚已搬文件；移动成功后旧目录保留为空壳（与系统面板一致）
 - 重定向后已打开程序未必立即生效，必要时重启 Explorer
 
 ## CI

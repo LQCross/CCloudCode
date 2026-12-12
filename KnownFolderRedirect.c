@@ -11,13 +11,14 @@
  *   4. 调 SHSetKnownFolderPath 写注册表（User Shell Folders / Shell Folders）
  *      并同步遗留老键名（My Video / My Pictures / My Music / Personal / Desktop），
  *      避免 GUID 键与老键名两套登记分裂。
- *   5. SHChangeNotify 通知 Explorer 刷新
+ *   5. 在目标目录确保默认 desktop.ini（特殊图标 + 本地化显示名），
+ *      并刷新 SHChangeNotify 通知 Explorer。
  *   6. /reset : 还原到用户目录下的默认标准文件夹
  *
  * 编译（MSVC）:
- *   cl /W4 /UTF-8 /O2 KnownFolderRedirect.c /Fe:KFR.exe shell32.lib ole32.lib shlwapi.lib userenv.lib advapi32.lib uuid.lib
+ *   cl /W4 /UTF-8 /O2 KnownFolderRedirect.c /Fe:KFR.exe shell32.lib ole32.lib shlwapi.lib advapi32.lib uuid.lib
  * 编译（MinGW）:
- *   gcc -Wall -Wextra -municode -O2 KnownFolderRedirect.c -o KFR.exe -lshell32 -lole32 -lshlwapi -luserenv -ladvapi32 -luuid
+ *   gcc -Wall -Wextra -municode -O2 KnownFolderRedirect.c -o KFR.exe -lshell32 -lole32 -lshlwapi -ladvapi32 -luuid
  *
  * 用法:
  *   KFR.exe query  <folder>
@@ -31,7 +32,6 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <shlwapi.h>
-#include <userenv.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -41,7 +41,6 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
-#pragma comment(lib, "userenv.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "uuid.lib")
 #endif
@@ -85,15 +84,54 @@ typedef struct {
     const KNOWNFOLDERID *id;
     const wchar_t *defaultRel;
     const wchar_t *legacy;   /* legacy shell-folder value name, NULL if none */
+    const wchar_t *ini;      /* default desktop.ini content, NULL if none */
 } FolderEntry;
 
+/* Default desktop.ini templates (Windows 10) for the special folder icon and
+ * localized display name. Kept as ASCII; written back as UTF-16LE BOM. */
+static const wchar_t kIniPictures[] =
+    L"[.ShellClassInfo]\r\n"
+    L"LocalizedResourceName=@%SystemRoot%\\system32\\shell32.dll,-21779\r\n"
+    L"InfoTip=@%SystemRoot%\\system32\\shell32.dll,-12688\r\n"
+    L"IconResource=%SystemRoot%\\system32\\imageres.dll,-113\r\n"
+    L"IconFile=%SystemRoot%\\system32\\shell32.dll\r\n"
+    L"IconIndex=-236\r\n";
+static const wchar_t kIniDocuments[] =
+    L"[.ShellClassInfo]\r\n"
+    L"LocalizedResourceName=@%SystemRoot%\\system32\\shell32.dll,-21770\r\n"
+    L"IconResource=%SystemRoot%\\system32\\imageres.dll,-112\r\n"
+    L"IconFile=%SystemRoot%\\system32\\shell32.dll\r\n"
+    L"IconIndex=-235\r\n";
+static const wchar_t kIniDesktop[] =
+    L"[.ShellClassInfo]\r\n"
+    L"LocalizedResourceName=@%SystemRoot%\\system32\\shell32.dll,-21769\r\n"
+    L"IconResource=%SystemRoot%\\system32\\imageres.dll,-183\r\n";
+static const wchar_t kIniDownloads[] =
+    L"[.ShellClassInfo]\r\n"
+    L"LocalizedResourceName=@%SystemRoot%\\system32\\shell32.dll,-21798\r\n"
+    L"IconResource=%SystemRoot%\\system32\\imageres.dll,-184\r\n";
+static const wchar_t kIniMusic[] =
+    L"[.ShellClassInfo]\r\n"
+    L"LocalizedResourceName=@%SystemRoot%\\system32\\shell32.dll,-21790\r\n"
+    L"InfoTip=@%SystemRoot%\\system32\\shell32.dll,-12689\r\n"
+    L"IconResource=%SystemRoot%\\system32\\imageres.dll,-108\r\n"
+    L"IconFile=%SystemRoot%\\system32\\shell32.dll\r\n"
+    L"IconIndex=-237\r\n";
+static const wchar_t kIniVideos[] =
+    L"[.ShellClassInfo]\r\n"
+    L"LocalizedResourceName=@%SystemRoot%\\system32\\shell32.dll,-21791\r\n"
+    L"InfoTip=@%SystemRoot%\\system32\\shell32.dll,-12690\r\n"
+    L"IconResource=%SystemRoot%\\system32\\imageres.dll,-189\r\n"
+    L"IconFile=%SystemRoot%\\system32\\shell32.dll\r\n"
+    L"IconIndex=-238\r\n";
+
 static const FolderEntry kFolders[] = {
-    { L"pictures",  &FOLDERID_Pictures,   L"Pictures",  L"My Pictures" },
-    { L"documents", &FOLDERID_Documents,  L"Documents", L"Personal"   },
-    { L"desktop",   &FOLDERID_Desktop,   L"Desktop",   L"Desktop"     },
-    { L"downloads", &FOLDERID_Downloads, L"Downloads", NULL          },
-    { L"music",     &FOLDERID_Music,      L"Music",     L"My Music"    },
-    { L"videos",    &FOLDERID_Videos,     L"Videos",    L"My Video"    },
+    { L"pictures",  &FOLDERID_Pictures,   L"Pictures",  L"My Pictures", kIniPictures },
+    { L"documents", &FOLDERID_Documents,  L"Documents", L"Personal",   kIniDocuments },
+    { L"desktop",   &FOLDERID_Desktop,   L"Desktop",   L"Desktop",     kIniDesktop   },
+    { L"downloads", &FOLDERID_Downloads, L"Downloads", NULL,          kIniDownloads },
+    { L"music",     &FOLDERID_Music,      L"Music",     L"My Music",    kIniMusic     },
+    { L"videos",    &FOLDERID_Videos,    L"Videos",    L"My Video",    kIniVideos    },
 };
 #define FOLDER_COUNT (sizeof(kFolders)/sizeof(kFolders[0]))
 
@@ -175,11 +213,11 @@ static BOOL MoveTree(const wchar_t *src, const wchar_t *dst)
     return ok;
 }
 
-/* Get user profile dir C:\Users\<user> */
+/* Get user profile dir (%USERPROFILE%) */
 static BOOL GetProfileDir(wchar_t *buf, size_t bufChars)
 {
-    DWORD n = (DWORD)bufChars;
-    return GetUserProfileDirectoryW(NULL, buf, &n);
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", buf, (DWORD)bufChars);
+    return n != 0 && n < bufChars;
 }
 
 /* ---------- registry legacy/ cache sync ---------- */
@@ -228,6 +266,41 @@ static void SyncLegacyAndCache(const FolderEntry *e, const wchar_t *path)
     CoTaskMemFree(guidStr);
 }
 
+/* Write desktop.ini as UTF-16LE with BOM. */
+static void WriteIniFile(const wchar_t *path, const wchar_t *content)
+{
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_ARCHIVE, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    BYTE bom[2] = { 0xFF, 0xFE };
+    DWORD wr = 0;
+    WriteFile(h, bom, 2, &wr, NULL);
+    WriteFile(h, content, (DWORD)(wcslen(content) * sizeof(wchar_t)), &wr, NULL);
+    CloseHandle(h);
+}
+
+/*
+ * Ensure the target folder carries its special-folder desktop.ini (icon and
+ * localized name). An existing ini is left untouched (moved over or custom);
+ * only its attributes are corrected. Folder gets the read-only attribute so
+ * Explorer processes the ini.
+ */
+static void EnsureDesktopIni(const FolderEntry *e, const wchar_t *dir)
+{
+    if (!e->ini) return;
+    wchar_t iniPath[MAX_PATH];
+    JoinPath(iniPath, MAX_PATH, dir, L"desktop.ini");
+
+    if (GetFileAttributesW(iniPath) == INVALID_FILE_ATTRIBUTES)
+        WriteIniFile(iniPath, e->ini);
+
+    SetFileAttributesW(iniPath,
+                       FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE);
+    DWORD d = GetFileAttributesW(dir);
+    if (d != INVALID_FILE_ATTRIBUTES && !(d & FILE_ATTRIBUTE_READONLY))
+        SetFileAttributesW(dir, d | FILE_ATTRIBUTE_READONLY);
+}
+
 /* ---------- core actions ---------- */
 
 /* Register path only, do not move files */
@@ -240,6 +313,7 @@ static HRESULT LinkFolder(const FolderEntry *e, const wchar_t *newPath)
     HRESULT hr = SHSetKnownFolderPath(e->id, KF_FLAG_DONT_UNEXPAND, NULL, newPath);
     if (SUCCEEDED(hr)) {
         SyncLegacyAndCache(e, newPath);
+        EnsureDesktopIni(e, newPath);
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, newPath, NULL);
         WOut(L"[\u5B8C\u6210] \u5DF2\u767B\u8BB0\u8DEF\u5F84(\u672A\u642C\u6587\u4EF6): %s\n", newPath);
     } else {
@@ -289,6 +363,7 @@ static HRESULT MoveFolder(const FolderEntry *e, const wchar_t *newPath)
         return hr;
     }
     SyncLegacyAndCache(e, newPath);
+    EnsureDesktopIni(e, newPath);
 
     SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, newPath, NULL);
     SHChangeNotify(SHCNE_MKDIR,      SHCNF_PATHW, newPath, NULL);
@@ -318,6 +393,7 @@ static HRESULT ResetFolder(const FolderEntry *e)
     HRESULT hr = SHSetKnownFolderPath(e->id, KF_FLAG_DONT_UNEXPAND, NULL, defPath);
     if (SUCCEEDED(hr)) {
         SyncLegacyAndCache(e, defPath);
+        EnsureDesktopIni(e, defPath);
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, defPath, NULL);
         WOut(L"[\u5B8C\u6210] \u5DF2\u8FD8\u539F\u9ED8\u8BA4\u4F4D\u7F6E\u3002\n");
     } else {
